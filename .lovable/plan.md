@@ -1,66 +1,27 @@
-## Fix field-event draw count + roll back Derby pool again
+## Create a complete architecture guide for BracketBounty
 
-### Problem
-After the previous re-draw, each of the 8 members got only **1 horse**, leaving 11 in the field. With 19 horses and 8 members, the expected result is **2 horses per member** (16 drawn, 3 in the field).
+### Goal
+One Markdown document, `ARCHITECTURE.md`, that gives anyone joining the project a full picture of how the app is built, how the information is organised, and what changed along the way. It goes in the project root, and a copy goes to your Files.
 
-Root cause: my last fix used `members.length` as the slot count for field events. But field events should respect `teams_per_player` — or, when that's left at the default `1` because the math doesn't divide evenly, auto-derive it from `floor(selected_teams / members)`.
+### What the document covers
+1. **Product overview**: private pools with no real money, Capture vs Standard modes, the supported competitions (CFP, NFL, NBA, NHL, MLB, NCAA Tournament, Kentucky Derby).
+2. **Information architecture**: every page (`/`, `/demo`, `/auth`, `/join`, `/create-pool`, `/my-pools`, `/pool/:id`, `/admin/rosters`), who can open it, what it shows and how users move between pages.
+3. **Tech stack**: Vite + React + TypeScript, Tailwind/shadcn, React Query, React Router, and Lovable Cloud (database, auth, functions).
+4. **Folder map**: `src/pages`, `src/components/{bracket,pool,admin,landing,layout,ui}`, `src/lib`, `src/hooks`, `src/contexts`, `supabase/functions`, `supabase/migrations`.
+5. **Data model**: each table (pools, pool_members, ownership, pool_rounds, pool_matchups, events, competition_rosters, competition_seasons, audit_log, profiles, user_roles and others) with its key columns and relationships, plus an ASCII entity diagram.
+6. **Security and access rules**: row-level security by pool membership and commissioner role, the Super Admin role, guest claim tokens, and Venmo masking.
+7. **Backend functions**: what each one does and when it runs (start-pool, sync-odds, sync-all-odds, lock-lines, auto-lock-lines, resolve-matchup, resolve-event, re-resolve-event, unresolve-event, sync-teams, fetch-ncaab-events).
+8. **Core flows**, each with a diagram:
+   - Pool creation wizard → lobby → start (team shuffle, rounds, matchups)
+   - Odds lifecycle: sync → lock at game time → resolve
+   - Capture Mode resolution against the spread, including self-matchups and best-of series
+   - Field events (Kentucky Derby): draw by seed, horses per member = max(setting, floor(horses / members)), the rest stay in the field, the commissioner declares the winner
+   - Guest join and claiming a membership after sign-in
+9. **Admin tooling**: rosters, events manager, Bridge to Pool, un-resolve, Danger Zone, manual odds sync.
+10. **Design system**: colours, fonts, owner avatars instead of team logos.
+11. **Change log**: the main changes and data fixes from this project's history (Derby addition and draw fixes, Bridge to Pool, the Gambler's Anonymous pool ownership and matchup repairs, the speculative-event cleanup).
+12. **Known issues and next steps**: for example, capture ownership transfers that sometimes needed manual fixes.
 
-The pool `578c19ac-e9b2-496b-a6c6-299f66494770` was created with `teams_per_player = 1` because the CreatePool wizard only auto-syncs that field when teams divide evenly into players (19 % 8 ≠ 0), so it stayed at the default.
-
-### Fix
-
-#### 1. Edge function `supabase/functions/start-pool/index.ts` — field-event branch
-
-Replace the slot calculation:
-
-```ts
-// Determine how many horses each member should receive.
-// Prefer the pool's configured teams_per_player; if it's the default 1
-// and the math allows more, derive from selected_teams / members so
-// uneven counts (e.g. 19 horses / 8 members → 2 each) work intuitively.
-const configuredPerMember = pool.teams_per_player ?? 1;
-const derivedPerMember = Math.floor(selectedTeams.length / members.length);
-const perMember = Math.max(configuredPerMember, derivedPerMember);
-const totalToDraw = Math.min(perMember * members.length, selectedTeams.length);
-
-const drawnEntries = sortedBySeed.slice(0, totalToDraw);
-const fieldEntries = sortedBySeed.slice(totalToDraw);
-```
-
-Then shuffle `drawnEntries` and assign round-robin `index % members.length` (existing logic already does this), so each member ends up with `perMember` horses.
-
-For the current pool: `perMember = max(1, floor(19/8)) = 2`, draws top 16 by seed, leaves the 3 longest shots in the field.
-
-#### 2. CreatePool wizard `src/pages/CreatePool.tsx` (small UX hardening)
-
-For `field_event` competitions, also auto-set `teams_per_player` to `floor(teams / players)` even when it doesn't divide evenly, so the stored value matches reality. This prevents the same confusion if the creator inspects the pool config later.
-
-```ts
-useEffect(() => {
-  if (effectiveTeamCount > 0 && playerCount > 0) {
-    const evenly = effectiveTeamCount % playerCount === 0;
-    const isField = selectedCompetition?.format === 'field_event';
-    if (evenly || isField) {
-      const computed = Math.max(1, Math.floor(effectiveTeamCount / playerCount));
-      form.setValue('teamsPerPlayer', computed);
-    }
-  }
-}, [effectiveTeamCount, playerCount, selectedCompetition, form]);
-```
-
-#### 3. Roll back pool `578c19ac-e9b2-496b-a6c6-299f66494770`
-
-Same data ops as before:
-- `DELETE FROM ownership WHERE pool_id = '578c19ac-...'`
-- `DELETE FROM pool_matchups WHERE pool_id = '578c19ac-...'` (none expected for field event, but safe)
-- `DELETE FROM pool_rounds WHERE pool_id = '578c19ac-...'`
-- `UPDATE pools SET status = 'lobby', winner_member_id = NULL, teams_per_player = 2 WHERE id = '578c19ac-...'` (also bumps the stored value to 2 so the configuration matches)
-- Insert `audit_log` entry: `pool_rolled_back` with note about second corrective re-draw.
-
-### Result
-Creator hits **Start Pool**, edge function draws the 16 favorites, randomly distributes 2 to each of the 8 members, leaves the 3 longest-shot horses in the field.
-
-### Notes
-- No DB schema changes.
-- `FieldView.tsx` already renders unowned horses as "In the field" — no UI changes needed.
-- Logic still degrades safely if `selected_teams.length < members.length` (totalToDraw clamps to selected_teams.length).
+### Technical details
+- The document is built from the project's code, its database structure (read-only lookups), the project memory and the chat history. It contains no secrets, keys or project IDs.
+- It is written to `ARCHITECTURE.md` and copied to `/mnt/documents/BracketBounty-Architecture.md`. App behaviour does not change.
