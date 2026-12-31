@@ -1,6 +1,7 @@
 import "https://deno.land/x/xhr@0.1.0/mod.ts";
 import { serve } from "https://deno.land/std@0.168.0/http/server.ts";
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
+import { bothTeamsInRoster, detectCFPPlayoffRound, isFinalEvent, isProtectedLine } from "./rules.ts";
 
 const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
@@ -173,40 +174,6 @@ function detectSeriesPlayoffRound(competitionKey: string, totalGames: number): {
   return { round_key: 'regular', round_order: 1 };
 }
 
-// Detect CFP playoff round based on game date
-function detectCFPPlayoffRound(startTime: Date, totalGames: number): { round_key: string; round_order: number } {
-  const month = startTime.getMonth(); // 0-indexed
-  const day = startTime.getDate();
-  
-  console.log(`CFP round detection for date: ${month + 1}/${day}, total games: ${totalGames}`);
-  
-  // CFP typically runs late December through early January
-  // First Round: Dec 20-21 (4 games)
-  // Quarterfinals: Dec 31 - Jan 1 (4 games)
-  // Semifinals: Jan 9-10 (2 games)
-  // Championship: Jan 20 (1 game)
-  
-  if (month === 11) { // December
-    if (day <= 22) {
-      return { round_key: 'first_round', round_order: 1 };
-    }
-    return { round_key: 'quarterfinals', round_order: 2 };
-  }
-  
-  if (month === 0) { // January
-    if (day <= 12) {
-      return { round_key: 'semifinals', round_order: 3 };
-    }
-    return { round_key: 'championship', round_order: 4 };
-  }
-  
-  // Fallback based on game count
-  if (totalGames === 1) return { round_key: 'championship', round_order: 4 };
-  if (totalGames === 2) return { round_key: 'semifinals', round_order: 3 };
-  if (totalGames <= 4) return { round_key: 'quarterfinals', round_order: 2 };
-  return { round_key: 'first_round', round_order: 1 };
-}
-
 // Detect March Madness round based on game date
 function detectMarchMadnessRound(startTime: Date): { round_key: string; round_order: number } {
   const month = startTime.getMonth(); // 0-indexed
@@ -285,6 +252,34 @@ serve(async (req) => {
 
     console.log(`Syncing odds for ${competition_key} (${sportKey})`);
 
+    // Load the active-season roster first: only games between two rostered teams are synced
+    const { data: activeSeason, error: seasonError } = await supabase
+      .from('competition_seasons')
+      .select('season')
+      .eq('competition_key', competition_key)
+      .eq('is_active', true)
+      .maybeSingle();
+    if (seasonError) throw new Error(`Failed to load active season: ${seasonError.message}`);
+    if (!activeSeason) throw new Error(`No active season for ${competition_key}`);
+
+    const { data: rosterRows, error: rosterError } = await supabase
+      .from('competition_rosters')
+      .select('team_code')
+      .eq('competition_key', competition_key)
+      .eq('season', activeSeason.season);
+    if (rosterError) throw new Error(`Failed to load roster: ${rosterError.message}`);
+
+    const rosterCodes = new Set<string>((rosterRows || []).map((r: any) => r.team_code));
+    if (rosterCodes.size === 0) {
+      // Nothing can match, so don't spend an Odds API request
+      const message = `The ${activeSeason.season} roster for ${competition_key} is empty`;
+      console.log(`${message}, skipping sync`);
+      return new Response(
+        JSON.stringify({ success: true, message, events_synced: 0, lines_synced: 0, detected_round: null, events: [] }),
+        { headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
+      );
+    }
+
     // Fetch odds from The Odds API
     const oddsUrl = `https://api.the-odds-api.com/v4/sports/${sportKey}/odds/?apiKey=${oddsApiKey}&regions=us&markets=${markets}&oddsFormat=american`;
     
@@ -319,7 +314,11 @@ serve(async (req) => {
     for (const event of oddsData) {
       const homeTeamInfo = getTeamInfo(event.home_team);
       const awayTeamInfo = getTeamInfo(event.away_team);
-      
+
+      if (!bothTeamsInRoster(rosterCodes, homeTeamInfo.code, awayTeamInfo.code)) {
+        continue;
+      }
+
       // Detect the round for this event
       const eventStartTime = new Date(event.commence_time);
       // Detect round for all competitions including March Madness
@@ -327,68 +326,87 @@ serve(async (req) => {
       
       console.log(`Event ${event.home_team} vs ${event.away_team} -> Round: ${roundInfo.round_key} (order: ${roundInfo.round_order})`);
 
-      // === Duplicate-safe matching ===
-      // Before upserting, check if a manually created event (external_event_id IS NULL)
-      // exists with the same teams for this competition. If so, adopt it.
+      const eventData = {
+        external_event_id: event.id,
+        competition_key,
+        round_key: roundInfo.round_key,
+        round_order: roundInfo.round_order,
+        home_team: homeTeamInfo.code,
+        away_team: awayTeamInfo.code,
+        start_time: event.commence_time,
+        status: eventStartTime > new Date() ? 'scheduled' : 'live',
+        event_type: (competition_key === 'nfl_playoffs' || competition_key === 'cfp') ? 'game' : 'series',
+      };
+
       let upsertedEvent: any = null;
 
-      const { data: manualMatch } = await supabase
+      const { data: feedMatch, error: feedMatchError } = await supabase
         .from('events')
-        .select('*')
-        .eq('competition_key', competition_key)
-        .is('external_event_id', null)
-        .or(`and(home_team.eq.${homeTeamInfo.code},away_team.eq.${awayTeamInfo.code}),and(home_team.eq.${awayTeamInfo.code},away_team.eq.${homeTeamInfo.code})`)
+        .select('id, status')
+        .eq('external_event_id', event.id)
         .maybeSingle();
+      if (feedMatchError) {
+        console.error('Error looking up event:', feedMatchError);
+        continue;
+      }
 
-      if (manualMatch) {
-        console.log(`Found manual event ${manualMatch.id} matching ${homeTeamInfo.code} vs ${awayTeamInfo.code}, adopting it`);
-        // Adopt the manual event by setting its external_event_id and updating fields
-        const { data: adopted, error: adoptError } = await supabase
+      // === Duplicate-safe matching ===
+      // Check if a manually created event (external_event_id IS NULL) exists with
+      // the same teams for this competition. If so, adopt it and keep its round.
+      let manualMatch: any = null;
+      if (!feedMatch) {
+        const { data, error: manualMatchError } = await supabase
           .from('events')
-          .update({
-            external_event_id: event.id,
-            home_team: homeTeamInfo.code,
-            away_team: awayTeamInfo.code,
-            start_time: event.commence_time,
-            status: new Date(event.commence_time) > new Date() ? 'scheduled' : 'live',
-          })
-          .eq('id', manualMatch.id)
-          .select()
-          .single();
-
-        if (adoptError) {
-          console.error('Error adopting manual event:', adoptError);
+          .select('id, status')
+          .eq('competition_key', competition_key)
+          .is('external_event_id', null)
+          .or(`and(home_team.eq.${homeTeamInfo.code},away_team.eq.${awayTeamInfo.code}),and(home_team.eq.${awayTeamInfo.code},away_team.eq.${homeTeamInfo.code})`)
+          .maybeSingle();
+        if (manualMatchError) {
+          console.error('Error looking up manual event:', manualMatchError);
           continue;
         }
-        upsertedEvent = adopted;
+        manualMatch = data;
+      }
+
+      const existingEvent = feedMatch ?? manualMatch;
+      if (isFinalEvent(existingEvent)) {
+        console.log(`Event ${existingEvent.id} is final, skipping`);
+        continue;
+      }
+
+      if (existingEvent) {
+        const { round_key: _roundKey, round_order: _roundOrder, event_type: _eventType, ...adoptData } = eventData;
+        // The status filter also covers an event finalized after the lookup above
+        const { data: updated, error: updateError } = await supabase
+          .from('events')
+          .update(feedMatch ? eventData : adoptData)
+          .eq('id', existingEvent.id)
+          .neq('status', 'final')
+          .select()
+          .maybeSingle();
+
+        if (updateError) {
+          console.error('Error updating event:', updateError);
+          continue;
+        }
+        if (!updated) {
+          console.log(`Event ${existingEvent.id} became final during sync, skipping`);
+          continue;
+        }
+        upsertedEvent = updated;
       } else {
-        // Normal upsert path
-        const eventData = {
-          external_event_id: event.id,
-          competition_key,
-          round_key: roundInfo.round_key,
-          round_order: roundInfo.round_order,
-          home_team: homeTeamInfo.code,
-          away_team: awayTeamInfo.code,
-          start_time: event.commence_time,
-          status: new Date(event.commence_time) > new Date() ? 'scheduled' : 'live',
-          event_type: (competition_key === 'nfl_playoffs' || competition_key === 'cfp') ? 'game' : 'series',
-        };
-
-        const { data: upserted, error: eventError } = await supabase
+        const { data: inserted, error: insertError } = await supabase
           .from('events')
-          .upsert(eventData, { 
-            onConflict: 'external_event_id',
-            ignoreDuplicates: false 
-          })
+          .insert(eventData)
           .select()
           .single();
 
-        if (eventError) {
-          console.error('Error upserting event:', eventError);
+        if (insertError) {
+          console.error('Error inserting event:', insertError);
           continue;
         }
-        upsertedEvent = upserted;
+        upsertedEvent = inserted;
       }
 
       syncedEvents.push({
@@ -418,18 +436,20 @@ serve(async (req) => {
 
           if (homeSpread && awaySpread) {
             // Check if line is already locked before updating
-            const { data: existingLine } = await supabase
+            const { data: existingLine, error: existingLineError } = await supabase
               .from('lines')
-              .select('id, locked_at, locked_line_payload')
+              .select('id, source, locked_at, locked_line_payload')
               .eq('event_id', upsertedEvent.id)
               .maybeSingle();
 
             // Self-healing lock: if game has started and line exists but isn't locked, lock it now
             const gameStarted = upsertedEvent.start_time && new Date(upsertedEvent.start_time) <= new Date();
 
-            if (existingLine?.locked_at) {
-              console.log(`Line for event ${upsertedEvent.id} is already locked, skipping update`);
-              syncedLines.push({ event_id: upsertedEvent.id, skipped: true, reason: 'already_locked' });
+            if (existingLineError) {
+              console.error('Error looking up line:', existingLineError);
+            } else if (isProtectedLine(existingLine)) {
+              console.log(`Line for event ${upsertedEvent.id} is locked or manual, skipping update`);
+              syncedLines.push({ event_id: upsertedEvent.id, skipped: true, reason: 'locked_or_manual' });
             } else if (gameStarted && existingLine && existingLine.locked_line_payload) {
               // Game started but line wasn't locked yet — lock the existing spread instead of overwriting
               console.log(`Game started for event ${upsertedEvent.id}, auto-locking existing line`);

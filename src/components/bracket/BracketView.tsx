@@ -2,6 +2,7 @@ import { useState, useMemo } from 'react';
 import { Link } from 'react-router-dom';
 import { cn } from '@/lib/utils';
 import type { Pool, AuditLogEntry, Team } from '@/lib/types';
+import { getDefaultRoundId, getDisplayRounds } from '@/lib/rounds';
 import { RoundTabs } from './RoundTabs';
 import { MatchupCard } from './MatchupCard';
 import { OwnedTeamsList } from './OwnedTeamsList';
@@ -23,43 +24,12 @@ export function BracketView({ pool, auditLogs, oddsLastUpdated }: BracketViewPro
   const { user } = useAuth();
   
   // Compute the most relevant round to show by default
-  // Filter out first_four round from display
-  const displayRounds = useMemo(() => pool.rounds, [pool.rounds]);
+  const displayRounds = useMemo(
+    () => getDisplayRounds(pool.rounds, pool.competitionKey),
+    [pool.rounds, pool.competitionKey]
+  );
 
-  const defaultRoundId = useMemo(() => {
-    const now = new Date();
-    
-    // 1. Find rounds with upcoming matchups (startTime in the future)
-    const roundsWithUpcoming = displayRounds.map(round => {
-      const upcomingMatchups = round.matchups.filter(m => 
-        m.startTime && new Date(m.startTime) > now && m.status === 'upcoming'
-      );
-      const soonestMatchup = upcomingMatchups.reduce((min, m) => {
-        if (!m.startTime) return min;
-        return !min || new Date(m.startTime) < new Date(min.startTime) ? m : min;
-      }, null as typeof round.matchups[0] | null);
-      
-      return { round, soonestMatchup };
-    }).filter(r => r.soonestMatchup !== null);
-    
-    // 2. If there are rounds with upcoming matchups, pick the one with the soonest game
-    if (roundsWithUpcoming.length > 0) {
-      roundsWithUpcoming.sort((a, b) => 
-        new Date(a.soonestMatchup!.startTime!).getTime() - 
-        new Date(b.soonestMatchup!.startTime!).getTime()
-      );
-      return roundsWithUpcoming[0].round.id;
-    }
-    
-    // 3. If no upcoming matchups, find the latest round with matchups (most recent action)
-    const roundsWithMatchups = displayRounds.filter(r => r.matchups.length > 0);
-    if (roundsWithMatchups.length > 0) {
-      return roundsWithMatchups[roundsWithMatchups.length - 1].id;
-    }
-    
-    // 4. Fallback to first round
-    return displayRounds[0]?.id || '';
-  }, [displayRounds]);
+  const defaultRoundId = useMemo(() => getDefaultRoundId(displayRounds), [displayRounds]);
   
   const [activeRoundId, setActiveRoundId] = useState(defaultRoundId);
   

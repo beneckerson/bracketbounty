@@ -1,4 +1,4 @@
-import { useState, useEffect, useMemo } from 'react';
+import { useState, useEffect, useMemo, useRef } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { z } from 'zod';
 import { useForm } from 'react-hook-form';
@@ -15,7 +15,8 @@ import { Header } from '@/components/layout/Header';
 import { CompetitionSelector } from '@/components/pool/CompetitionSelector';
 import { AllocationCalculator } from '@/components/pool/AllocationCalculator';
 import { MatchupPreview, groupMatchupsByRound, type MatchupPreviewData } from '@/components/pool/MatchupPreview';
-import { getCompetition, CompetitionConfig } from '@/lib/competitions';
+import { CompetitionConfig } from '@/lib/competitions';
+import { getActiveSeason } from '@/lib/seasons';
 import { useAuth } from '@/contexts/AuthContext';
 import { useToast } from '@/hooks/use-toast';
 import { supabase } from '@/integrations/supabase/client';
@@ -48,6 +49,8 @@ const STEPS = [
 export default function CreatePool() {
   const [currentStep, setCurrentStep] = useState(1);
   const [selectedCompetition, setSelectedCompetition] = useState<CompetitionConfig | null>(null);
+  const [loadingCompetition, setLoadingCompetition] = useState(false);
+  const latestCompetitionKey = useRef<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [showSuccess, setShowSuccess] = useState(false);
   const [createdPool, setCreatedPool] = useState<{ id: string; inviteCode: string } | null>(null);
@@ -80,28 +83,44 @@ export default function CreatePool() {
   });
 
   const handleCompetitionSelect = async (comp: CompetitionConfig) => {
-    setSelectedCompetition(comp);
+    latestCompetitionKey.current = comp.key;
+    setSelectedCompetition(null);
+    setLoadingCompetition(true);
     form.setValue('competitionKey', comp.key);
+    form.setValue('selectedTeams', []);
     form.setValue('maxPlayers', Math.min(8, comp.maxPlayers));
     if (!comp.captureEnabled) {
       form.setValue('mode', 'standard');
     }
-    
-    // Auto-fetch all teams from the roster for this competition
+
     try {
-      const { data: rosterData } = await supabase
+      // The season comes from competition_seasons, never from the static config
+      const season = await getActiveSeason(comp.key);
+
+      // Auto-fetch all teams from the active season's roster
+      const { data: rosterData, error: rosterError } = await supabase
         .from('competition_rosters')
         .select('team_code')
         .eq('competition_key', comp.key)
-        .eq('season', comp.season);
-      
-      if (rosterData && rosterData.length > 0) {
-        const allTeamCodes = rosterData.map(r => r.team_code);
-        form.setValue('selectedTeams', allTeamCodes);
-      }
+        .eq('season', season);
+      if (rosterError) throw rosterError;
 
+      // Ignore a slow response for a competition that is no longer selected
+      if (latestCompetitionKey.current !== comp.key) return;
+
+      form.setValue('selectedTeams', (rosterData || []).map(r => r.team_code));
+      setSelectedCompetition({ ...comp, season });
     } catch (error) {
-      console.error('Error fetching roster teams:', error);
+      if (latestCompetitionKey.current !== comp.key) return;
+      console.error('Error loading competition season:', error);
+      form.setValue('competitionKey', '');
+      toast({
+        title: `Couldn't load ${comp.name}`,
+        description: 'The current season could not be loaded. Please select it again.',
+        variant: 'destructive',
+      });
+    } finally {
+      if (latestCompetitionKey.current === comp.key) setLoadingCompetition(false);
     }
   };
 
@@ -692,7 +711,7 @@ export default function CreatePool() {
                   )}
 
                   {currentStep < 4 ? (
-                    <Button type="button" onClick={nextStep}>
+                    <Button type="button" onClick={nextStep} disabled={loadingCompetition}>
                       Continue
                       <ArrowRight className="h-4 w-4 ml-2" />
                     </Button>
