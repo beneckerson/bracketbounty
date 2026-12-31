@@ -14,6 +14,73 @@ export function bothTeamsInRoster(
   return roster.has(homeCode) && roster.has(awayCode);
 }
 
+export interface FinalEventResult {
+  home_team: string;
+  away_team: string;
+  winner_team_code: string | null;
+  final_home_score: number | null;
+  final_away_score: number | null;
+}
+
+/** Identify the real-world loser of a final event, using scores as a fallback. */
+export function getLosingTeamCode(event: FinalEventResult): string | null {
+  if (event.winner_team_code === event.home_team) return event.away_team;
+  if (event.winner_team_code === event.away_team) return event.home_team;
+
+  if (
+    event.final_home_score !== null &&
+    event.final_away_score !== null &&
+    event.final_home_score !== event.final_away_score
+  ) {
+    return event.final_home_score > event.final_away_score
+      ? event.away_team
+      : event.home_team;
+  }
+
+  return null;
+}
+
+/** A team is alive only while it is rostered and has not lost a final event. */
+export function bothTeamsAlive(
+  roster: ReadonlySet<string>,
+  eliminated: ReadonlySet<string>,
+  homeCode: string,
+  awayCode: string,
+): boolean {
+  return bothTeamsInRoster(roster, homeCode, awayCode) &&
+    !eliminated.has(homeCode) &&
+    !eliminated.has(awayCode);
+}
+
+export interface UpcomingEventForSync {
+  home_team: string;
+  away_team: string;
+  lines?: { locked_at: string | null } | Array<{ locked_at: string | null }> | null;
+}
+
+export interface PoolForSync {
+  selected_teams: string[] | null;
+}
+
+/** Whether a relevant pool still needs an odds fetch for an upcoming game. */
+export function hasUnlockedUpcomingGame(
+  pools: PoolForSync[],
+  events: UpcomingEventForSync[],
+  roster: ReadonlySet<string>,
+  eliminated: ReadonlySet<string>,
+): boolean {
+  return events.some((event) => {
+    const line = Array.isArray(event.lines) ? event.lines[0] : event.lines;
+    if (line?.locked_at) return false;
+    if (!bothTeamsAlive(roster, eliminated, event.home_team, event.away_team)) return false;
+
+    return pools.some((pool) => {
+      const selectedTeams = pool.selected_teams || [];
+      return selectedTeams.includes(event.home_team) || selectedTeams.includes(event.away_team);
+    });
+  });
+}
+
 /** Final events are immutable for the odds sync. */
 export function isFinalEvent(event: { status: string } | null | undefined): boolean {
   return event?.status === 'final';
@@ -26,8 +93,36 @@ export function isProtectedLine(
   return !!line && (!!line.locked_at || line.source === 'manual');
 }
 
-/** Detect the CFP round from the kickoff date (UTC). */
-export function detectCFPPlayoffRound(startTime: Date, totalGames: number): RoundInfo {
+/** Get the calendar date in the CFP's Eastern-time schedule. */
+function getEasternDateKey(startTime: Date): string {
+  const parts = new Intl.DateTimeFormat('en-US', {
+    timeZone: 'America/New_York',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).formatToParts(startTime);
+  const value = (type: string) => parts.find((part) => part.type === type)?.value || '';
+  return `${value('year')}-${value('month')}-${value('day')}`;
+}
+
+/** Detect the CFP round from the kickoff date. */
+export function detectCFPPlayoffRound(
+  startTime: Date,
+  totalGames: number,
+  season?: string,
+): RoundInfo {
+  if (season === '2026-2027') {
+    const dateKey = getEasternDateKey(startTime);
+
+    // The 2026-2027 CFP schedule is defined in Eastern-time calendar dates.
+    if (dateKey < '2026-12-30') return { round_key: 'first_round', round_order: 1 };
+    if (dateKey <= '2027-01-01') return { round_key: 'quarterfinals', round_order: 2 };
+    if (dateKey < '2027-01-14') return { round_key: 'quarterfinals', round_order: 2 };
+    if (dateKey <= '2027-01-15') return { round_key: 'semifinals', round_order: 3 };
+    if (dateKey < '2027-01-25') return { round_key: 'semifinals', round_order: 3 };
+    return { round_key: 'championship', round_order: 4 };
+  }
+
   const month = startTime.getUTCMonth(); // 0-indexed
   const day = startTime.getUTCDate();
 

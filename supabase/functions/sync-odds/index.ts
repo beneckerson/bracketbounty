@@ -1,7 +1,7 @@
 import "https://deno.land/x/xhr@0.1.0/mod.ts";
 import { serve } from "https://deno.land/std@0.168.0/http/server.ts";
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
-import { bothTeamsInRoster, detectCFPPlayoffRound, isFinalEvent, isProtectedLine } from "./rules.ts";
+import { bothTeamsAlive, detectCFPPlayoffRound, getLosingTeamCode, hasUnlockedUpcomingGame, isFinalEvent, isProtectedLine } from "./rules.ts";
 
 const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
@@ -209,10 +209,11 @@ function detectMarchMadnessRound(startTime: Date): { round_key: string; round_or
 function detectPlayoffRound(
   competitionKey: string, 
   startTime: Date, 
-  totalGames: number
+  totalGames: number,
+  season?: string
 ): { round_key: string; round_order: number } {
   if (competitionKey === 'cfp') {
-    return detectCFPPlayoffRound(startTime, totalGames);
+    return detectCFPPlayoffRound(startTime, totalGames, season);
   }
   if (competitionKey === 'nfl_playoffs') {
     return detectNFLPlayoffRound(startTime, totalGames);
@@ -280,6 +281,67 @@ serve(async (req) => {
       );
     }
 
+    const isCFP2026Season = competition_key === 'cfp' && activeSeason.season === '2026-2027';
+    const eliminatedTeamCodes = new Set<string>();
+
+    if (isCFP2026Season) {
+      // Events have no season column; use the CFP season's Aug 1–Jul 31 window
+      // so the January 2026 final does not eliminate Miami from this season.
+      const { data: finalEvents, error: finalEventsError } = await supabase
+        .from('events')
+        .select('home_team, away_team, winner_team_code, final_home_score, final_away_score')
+        .eq('competition_key', 'cfp')
+        .eq('status', 'final')
+        .gte('start_time', '2026-08-01T00:00:00.000Z')
+        .lt('start_time', '2027-08-01T00:00:00.000Z');
+      if (finalEventsError) throw new Error(`Failed to load final CFP events: ${finalEventsError.message}`);
+
+      for (const finalEvent of finalEvents || []) {
+        const losingTeam = getLosingTeamCode(finalEvent);
+        if (losingTeam) eliminatedTeamCodes.add(losingTeam);
+      }
+
+      // Do not spend an Odds API request unless a lobby/active pool has a
+      // relevant upcoming event whose line is not locked yet.
+      const { data: syncPools, error: syncPoolsError } = await supabase
+        .from('pools')
+        .select('id, selected_teams')
+        .eq('competition_key', 'cfp')
+        .in('status', ['lobby', 'active']);
+      if (syncPoolsError) throw new Error(`Failed to load CFP pools: ${syncPoolsError.message}`);
+
+      const { data: upcomingEvents, error: upcomingEventsError } = await supabase
+        .from('events')
+        .select('id, home_team, away_team, lines(locked_at)')
+        .eq('competition_key', 'cfp')
+        .gt('start_time', new Date().toISOString())
+        .in('status', ['scheduled', 'live']);
+      if (upcomingEventsError) throw new Error(`Failed to load upcoming CFP events: ${upcomingEventsError.message}`);
+
+      const shouldFetchOdds = hasUnlockedUpcomingGame(
+        syncPools || [],
+        upcomingEvents || [],
+        rosterCodes,
+        eliminatedTeamCodes,
+      );
+
+      if (!shouldFetchOdds) {
+        console.log('No CFP 2026-2027 lobby/active pool has an unlocked upcoming game; skipping Odds API call');
+        return new Response(
+          JSON.stringify({
+            success: true,
+            skipped: true,
+            message: 'No CFP 2026-2027 lobby or active pool has an unlocked upcoming game',
+            events_synced: 0,
+            lines_synced: 0,
+            detected_round: null,
+            events: [],
+          }),
+          { headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
+        );
+      }
+    }
+
     // Fetch odds from The Odds API
     const oddsUrl = `https://api.the-odds-api.com/v4/sports/${sportKey}/odds/?apiKey=${oddsApiKey}&regions=us&markets=${markets}&oddsFormat=american`;
     
@@ -315,14 +377,14 @@ serve(async (req) => {
       const homeTeamInfo = getTeamInfo(event.home_team);
       const awayTeamInfo = getTeamInfo(event.away_team);
 
-      if (!bothTeamsInRoster(rosterCodes, homeTeamInfo.code, awayTeamInfo.code)) {
+      if (!bothTeamsAlive(rosterCodes, eliminatedTeamCodes, homeTeamInfo.code, awayTeamInfo.code)) {
         continue;
       }
 
       // Detect the round for this event
       const eventStartTime = new Date(event.commence_time);
       // Detect round for all competitions including March Madness
-      const roundInfo = detectPlayoffRound(competition_key, eventStartTime, totalGames);
+      const roundInfo = detectPlayoffRound(competition_key, eventStartTime, totalGames, activeSeason.season);
       
       console.log(`Event ${event.home_team} vs ${event.away_team} -> Round: ${roundInfo.round_key} (order: ${roundInfo.round_order})`);
 
@@ -639,7 +701,7 @@ serve(async (req) => {
         success: true,
         events_synced: syncedEvents.length,
         lines_synced: syncedLines.length,
-        detected_round: referenceDate ? detectPlayoffRound(competition_key, referenceDate, totalGames) : null,
+        detected_round: referenceDate ? detectPlayoffRound(competition_key, referenceDate, totalGames, activeSeason.season) : null,
         events: syncedEvents,
       }),
       { headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
