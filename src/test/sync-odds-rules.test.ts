@@ -4,9 +4,11 @@ import {
   bothTeamsInRoster,
   detectCFPPlayoffRound,
   getLosingTeamCode,
+  getPregameRefreshEvents,
   hasUnlockedUpcomingGame,
   isFinalEvent,
   isProtectedLine,
+  needsPregameRefresh,
 } from '../../supabase/functions/sync-odds/rules.ts';
 
 describe('sync-odds rules', () => {
@@ -84,5 +86,66 @@ describe('sync-odds rules', () => {
     expect(detectCFPPlayoffRound(new Date('2027-01-14T17:00:00Z'), 2, '2026-2027').round_key).toBe('semifinals');
     expect(detectCFPPlayoffRound(new Date('2027-01-16T01:00:00Z'), 2, '2026-2027').round_key).toBe('semifinals');
     expect(detectCFPPlayoffRound(new Date('2027-01-26T01:00:00Z'), 1, '2026-2027').round_key).toBe('championship');
+  });
+});
+
+
+describe('CFP pregame odds refresh', () => {
+  const now = new Date('2027-01-01T16:50:00.000Z');
+  const roster = new Set(['NOTRE_DAME_FIGHTING_IRISH', 'IOWA_HAWKEYES']);
+  const pools = [{ selected_teams: ['IOWA_HAWKEYES'] }];
+  const event = {
+    home_team: 'NOTRE_DAME_FIGHTING_IRISH',
+    away_team: 'IOWA_HAWKEYES',
+    external_event_id: 'feed-iowa-notre-dame',
+    start_time: '2027-01-01T17:00:00.000Z',
+    status: 'scheduled',
+    lines: {
+      locked_at: null,
+      source: 'the-odds-api',
+      locked_line_payload: { fetched_at: '2027-01-01T14:45:00.000Z' },
+    },
+  };
+
+  it('refreshes a relevant stale line 10 minutes before kickoff', () => {
+    expect(needsPregameRefresh(event, now)).toBe(true);
+    expect(getPregameRefreshEvents(pools, [event], roster, new Set(), now)).toHaveLength(1);
+  });
+
+  it('does not refresh outside the 10-15 minute window', () => {
+    expect(needsPregameRefresh({ ...event, start_time: '2027-01-01T16:59:00.000Z' }, now)).toBe(false);
+    expect(needsPregameRefresh({ ...event, start_time: '2027-01-01T17:05:00.000Z' }, now)).toBe(false);
+  });
+
+  it('does not refresh locked or manual lines', () => {
+    expect(needsPregameRefresh({
+      ...event,
+      lines: { ...event.lines, locked_at: '2027-01-01T16:45:00.000Z' },
+    }, now)).toBe(false);
+    expect(needsPregameRefresh({
+      ...event,
+      lines: { ...event.lines, source: 'manual' },
+    }, now)).toBe(false);
+  });
+
+  it('does not duplicate a refresh when the line was fetched in the last five minutes', () => {
+    expect(needsPregameRefresh({
+      ...event,
+      lines: {
+        ...event.lines,
+        locked_line_payload: { fetched_at: '2027-01-01T16:48:00.000Z' },
+      },
+    }, now)).toBe(false);
+  });
+
+  it('does not refresh live or final events', () => {
+    expect(needsPregameRefresh({ ...event, status: 'live' }, now)).toBe(false);
+    expect(needsPregameRefresh({ ...event, status: 'final' }, now)).toBe(false);
+  });
+
+  it('requires a relevant pool and two rostered teams that are still alive', () => {
+    expect(getPregameRefreshEvents([], [event], roster, new Set(), now)).toHaveLength(0);
+    expect(getPregameRefreshEvents(pools, [event], new Set(['IOWA_HAWKEYES']), new Set(), now)).toHaveLength(0);
+    expect(getPregameRefreshEvents(pools, [event], roster, new Set(['IOWA_HAWKEYES']), now)).toHaveLength(0);
   });
 });

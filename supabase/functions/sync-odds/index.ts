@@ -1,7 +1,7 @@
 import "https://deno.land/x/xhr@0.1.0/mod.ts";
 import { serve } from "https://deno.land/std@0.168.0/http/server.ts";
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
-import { bothTeamsAlive, detectCFPPlayoffRound, getLosingTeamCode, hasUnlockedUpcomingGame, isFinalEvent, isProtectedLine } from "./rules.ts";
+import { bothTeamsAlive, detectCFPPlayoffRound, getLosingTeamCode, getPregameRefreshEvents, hasUnlockedUpcomingGame, isFinalEvent, isProtectedLine } from "./rules.ts";
 
 const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
@@ -240,7 +240,25 @@ serve(async (req) => {
     const supabaseServiceKey = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')!;
     const supabase = createClient(supabaseUrl, supabaseServiceKey);
 
-    const { competition_key, markets = 'spreads' } = await req.json();
+    const body = await req.json();
+    const { competition_key, markets = 'spreads', external_event_ids, pregame = false } = body;
+
+    if (
+      external_event_ids !== undefined &&
+      (!Array.isArray(external_event_ids) || external_event_ids.some((id: unknown) => typeof id !== 'string' || id.length === 0))
+    ) {
+      return new Response(
+        JSON.stringify({ success: false, error: 'external_event_ids must be an array of non-empty strings' }),
+        { status: 400, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
+      );
+    }
+    if (typeof pregame !== 'boolean') {
+      return new Response(
+        JSON.stringify({ success: false, error: 'pregame must be a boolean' }),
+        { status: 400, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
+      );
+    }
+    const externalEventIds = external_event_ids as string[] | undefined;
     
     if (!competition_key) {
       throw new Error('competition_key is required');
@@ -312,18 +330,24 @@ serve(async (req) => {
 
       const { data: upcomingEvents, error: upcomingEventsError } = await supabase
         .from('events')
-        .select('id, home_team, away_team, lines(locked_at)')
+        .select('id, external_event_id, home_team, away_team, start_time, status, lines(locked_at, source, locked_line_payload)')
         .eq('competition_key', 'cfp')
         .gt('start_time', new Date().toISOString())
         .in('status', ['scheduled', 'live']);
       if (upcomingEventsError) throw new Error(`Failed to load upcoming CFP events: ${upcomingEventsError.message}`);
 
-      const shouldFetchOdds = hasUnlockedUpcomingGame(
-        syncPools || [],
-        upcomingEvents || [],
-        rosterCodes,
-        eliminatedTeamCodes,
-      );
+      const eventsToConsider = externalEventIds
+        ? (upcomingEvents || []).filter((event: any) => externalEventIds.includes(event.external_event_id))
+        : upcomingEvents || [];
+
+      const shouldFetchOdds = pregame
+        ? getPregameRefreshEvents(syncPools || [], eventsToConsider, rosterCodes, eliminatedTeamCodes).length > 0
+        : hasUnlockedUpcomingGame(
+          syncPools || [],
+          eventsToConsider,
+          rosterCodes,
+          eliminatedTeamCodes,
+        );
 
       if (!shouldFetchOdds) {
         console.log('No CFP 2026-2027 lobby/active pool has an unlocked upcoming game; skipping Odds API call');
@@ -374,6 +398,8 @@ serve(async (req) => {
     const syncedLines: any[] = [];
 
     for (const event of oddsData) {
+      if (externalEventIds && !externalEventIds.includes(event.id)) continue;
+
       const homeTeamInfo = getTeamInfo(event.home_team);
       const awayTeamInfo = getTeamInfo(event.away_team);
 

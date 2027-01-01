@@ -93,6 +93,69 @@ export function isProtectedLine(
   return !!line && (!!line.locked_at || line.source === 'manual');
 }
 
+export interface PregameLine {
+  locked_at: string | null;
+  source: string;
+  locked_line_payload?: { fetched_at?: string | null } | null;
+}
+
+export interface PregameEventForSync {
+  home_team: string;
+  away_team: string;
+  external_event_id: string | null;
+  start_time: string;
+  status: string;
+  lines?: PregameLine | PregameLine[] | null;
+}
+
+/** The pregame checker targets games 10–15 minutes before kickoff. */
+export function isInPregameWindow(startTime: string, now: Date): boolean {
+  const startMs = Date.parse(startTime);
+  if (!Number.isFinite(startMs)) return false;
+  const minutesUntilStart = (startMs - now.getTime()) / 60_000;
+  return minutesUntilStart >= 10 && minutesUntilStart < 15;
+}
+
+/** Whether an event needs its one targeted pre-kickoff odds refresh. */
+export function needsPregameRefresh(event: PregameEventForSync, now = new Date()): boolean {
+  if (event.status !== 'scheduled') return false;
+  if (!isInPregameWindow(event.start_time, now)) return false;
+
+  const line = Array.isArray(event.lines) ? event.lines[0] : event.lines;
+  if (isProtectedLine(line)) return false;
+
+  // A fetch within the last five minutes is already fresh enough and prevents
+  // duplicate API calls if the scheduled checker is retried.
+  const fetchedAt = line?.locked_line_payload?.fetched_at;
+  if (fetchedAt) {
+    const fetchedMs = Date.parse(fetchedAt);
+    if (Number.isFinite(fetchedMs) && fetchedMs > now.getTime() - 5 * 60_000) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+/** Filter pregame candidates to games relevant to live pools and surviving teams. */
+export function getPregameRefreshEvents(
+  pools: PoolForSync[],
+  events: PregameEventForSync[],
+  roster: ReadonlySet<string>,
+  eliminated: ReadonlySet<string>,
+  now = new Date(),
+): PregameEventForSync[] {
+  return events.filter((event) => {
+    if (!needsPregameRefresh(event, now)) return false;
+    if (!bothTeamsAlive(roster, eliminated, event.home_team, event.away_team)) return false;
+
+    return pools.some((pool) => {
+      const selectedTeams = pool.selected_teams || [];
+      return selectedTeams.includes(event.home_team) || selectedTeams.includes(event.away_team);
+    });
+  });
+}
+
 /** Get the calendar date in the CFP's Eastern-time schedule. */
 function getEasternDateKey(startTime: Date): string {
   const parts = new Intl.DateTimeFormat('en-US', {
